@@ -12,28 +12,38 @@ import pyperclip
 import sounddevice as sd
 import numpy as np
 import wave
-import pvporcupine
-import whisper
+from faster_whisper import WhisperModel
 import win32gui
 import win32process
 from typing import Optional, Tuple
 
 # local agent (LLM) wrapper
 from langchain_agent import run_agent
-
+# ----------------------
+# Chat logger
+# ----------------------
+def update_chat(sender, message):
+    print(f"[{sender}] {message}")
 # ----------------------
 # CONFIG (edit these)
 # ----------------------
-WAKE_WORDS = ["jarvis"]
 
-WHISPER_MODEL = "small"        # tiny/base/small/medium as you prefer
-PORCUPINE_ACCESS_KEY = "/iP+xR7C5ILPkauFpsAchFwypVxYwgMSswKoQyxWlRdWkFuaXsPkPg=="
+MIC_DEVICE = 1
+WHISPER_MODEL = "medium"        # tiny/base/small/medium as you prefer
 VOICE_DIR = os.path.join(os.path.dirname(__file__), "voices")
 HINDI_ONNX = os.path.join(VOICE_DIR, "hi_IN-pratham-medium.onnx")
 ENGLISH_ONNX = os.path.join(VOICE_DIR, "en_US-amy-low.onnx")  # optional
 DANGEROUS_MODE = False# set True only if you want full OS automation without prompts
 PYTTS_FALLBACK = True   # use pyttsx3 fallback if ONNX or Edge fail
 
+APP_MAP = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "paint": "mspaint.exe",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "chrome": "chrome.exe"
+}
 pyautogui.FAILSAFE = False
 
 # ----------------------
@@ -43,7 +53,7 @@ try:
     import onnxruntime as ort
 except Exception:
     ort = None
-
+    
 def load_onnx_tts_model(path: str):
     """Try to create an ONNX runtime session. Returns session or None."""
     if not ort:
@@ -58,8 +68,8 @@ def load_onnx_tts_model(path: str):
         print("[TTS] Failed to load ONNX:", e)
         return None
 
-HINDI_TTS_SESS = load_onnx_tts_model(HINDI_ONNX)
-EN_TTS_SESS = load_onnx_tts_model(ENGLISH_ONNX) if os.path.exists(ENGLISH_ONNX) else None
+HINDI_TTS_SESS = None
+EN_TTS_SESS = None
 
 def synthesize_onnx(sess, text: str, out_wav: str):
     """
@@ -217,13 +227,17 @@ def speak(text: str, lang_hint: str = "en"):
 # Whisper ASR helpers
 # ----------------------
 print("[Jarvis] Loading Whisper model...")
-whisper_model = whisper.load_model(WHISPER_MODEL)
+whisper_model = WhisperModel(WHISPER_MODEL,device="cpu",compute_type="int8")
 print("[Jarvis] Whisper ready ✅")
 
 def record_audio(filename="last_record.wav", duration=4, samplerate=16000):
     print(f"[DEBUG] Recording {duration}s → {filename}")
-    audio = sd.rec(int(duration * samplerate), samplerate=samplerate, channels=1, dtype=np.int16)
+    print("Recording started...")
+    audio = sd.rec(int(duration * samplerate), samplerate=samplerate, channels=1, dtype=np.int16,device=MIC_DEVICE)
+    print("Recording....")
     sd.wait()
+    print("Recording Finished! ")
+    print("Max volume:", np.max(np.abs(audio)))
     with wave.open(filename, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -233,21 +247,24 @@ def record_audio(filename="last_record.wav", duration=4, samplerate=16000):
 
 def transcribe(filename="last_record.wav") -> Tuple[str, str]:
     print(f"[DEBUG] Transcribing {filename}")
+
     try:
-        res = whisper_model.transcribe(filename, fp16=False)
-        text = res.get("text", "").strip()
-        lang = res.get("language", "unknown")
+        segments, info = whisper_model.transcribe(
+            filename,
+            beam_size=5
+        )
+
+        text = " ".join(
+            segment.text for segment in segments
+        ).strip()
+
+        lang = info.language
+
         return text, lang
+
     except Exception as e:
         print("[ASR] transcription error:", e)
         return "", "unknown"
-
-# ----------------------
-# Wake-word (Porcupine)
-# ----------------------
-print("[Jarvis] Initializing Porcupine...")
-porcupine = pvporcupine.create(access_key=PORCUPINE_ACCESS_KEY, keywords=WAKE_WORDS)
-print("[Jarvis] Porcupine ready ✅")
 
 def get_active_window_info():
     """Return tuple (process_name, window_title, hwnd)"""
@@ -281,20 +298,31 @@ def execute_action(action: dict, user_lang_hint=None):
     proc, title, hwnd = get_active_window_info()
 
     if act == "open_app":
-        target = action.get("target", "")
+        target = (
+            action.get("target")
+            or action.get("app")
+            or""
+        )
         try:
-            if "chrome" in target.lower():
-                subprocess.Popen("start chrome", shell=True)
-            elif "notepad" in target.lower():
-                subprocess.Popen("notepad.exe", shell=True)
+            target = target.lower().strip()
+
+            if target in APP_MAP:
+                os.startfile(APP_MAP[target])
             else:
-                os.system(f"start {target}")
-            msg = action.get("text", f"Opened {target}.")
+                os.startfile(target)
+
+            msg = action.get(
+                "text",
+                f"Opened {target}."
+            )
+
             update_chat("Jarvis", msg)
             speak(msg, lang_hint=user_lang_hint)
+
         except Exception as e:
             print("[ERR] open_app:", e)
             speak("I couldn't open that app.", lang_hint=user_lang_hint)
+                    
 
     elif act == "type_text":
         txt = action.get("text", "")
@@ -387,57 +415,43 @@ except Exception:
 # Main loop
 # ----------------------
 def main():
-    print("[Jarvis] Online — say 'Jarvis' to wake me.")
-    pa = sd.RawInputStream(samplerate=16000, blocksize=512, dtype=np.int16, channels=1)
-    pa.start()
+    print("[Jarvis] Online — Press Enter and Speak.")
     while True:
-        data, _ = pa.read(512)
-        pcm = np.frombuffer(data, dtype=np.int16)
+        input("\nPress ENTER to start...")
+        print("🎤 Speak now...")
+
+        record_audio(
+            duration=5,
+            filename="last_record.wav"
+        )
+        text, detected_lang = transcribe("last_record.wav")
+
+        print(f"[You said] {text} (lang={detected_lang})")
+        update_chat("You", text)
+
+        if not text.strip():
+            speak("मैंने कुछ नहीं सुना।", lang_hint="hi")
+            continue
+
+        active_proc, active_title, active_hwnd = get_active_window_info()
+
         try:
-            kw_idx = porcupine.process(pcm)
+            reply_text, action_data = run_agent(
+                text,
+                active_app=active_proc,
+                lang_hint=detected_lang
+            )
         except Exception as e:
-            print("[Wake error]", e)
-            kw_idx = -1
+            print("[Agent Error]", e)
+            reply_text = "मुझे एक त्रुटि हुई।"
+            action_data = {
+                "action": "answer",
+                "text": reply_text
+            }
 
-        if kw_idx >= 0:
-            print("[Wake] Detected")
-            # quick listening prompt
-            speak("मैं सुन रहा हूँ", lang_hint="hi")
+        print("[DEBUG]", action_data)
 
-            record_audio(duration=4, filename="last_record.wav")
-            text, detected_lang = transcribe("last_record.wav")
-            print(f"[You said] {text}  (lang={detected_lang})")
-            update_chat("You", text)
-
-            if not text.strip():
-                speak("मैंने कुछ नहीं सुना, कृपया दोहराइए।", lang_hint=detected_lang)
-                continue
-
-            active_proc, active_title, active_hwnd = get_active_window_info()
-            try:
-                # request agent to act
-                reply_text, action_data = run_agent(text, active_app=active_proc, lang_hint=detected_lang)
-            except Exception as e:
-                print("[Agent] runtime error:", e)
-                reply_text, action_data = "Sorry, I had an error.", {"action":"answer","text":"Sorry, I had an error."}
-
-            # ensure safe action dict
-            if not isinstance(action_data, dict) or "action" not in action_data:
-                action_data = {"action":"answer","text": str(reply_text)}
-
-            print("[DEBUG] Agent reply:", reply_text)
-            print("[DEBUG] Agent action_data:", action_data)
-
-            # execute or speak
-            if action_data.get("action") != "answer":
-                # optionally enforce safe mode (DANGEROUS_MODE false prevents destructive commands)
-                if not DANGEROUS_MODE and action_data.get("action") in ("run_command", "write_file", "delete_file"):
-                    speak("This action is potentially dangerous. Enable dangerous mode to allow it.", lang_hint=detected_lang)
-                else:
-                    execute_action(action_data, user_lang_hint=detected_lang)
-            else:
-                # speak only the answer text (not JSON)
-                execute_action(action_data, user_lang_hint=detected_lang)
-
+        execute_action(action_data, detected_lang)
+        
 if __name__ == "__main__":
     main()
