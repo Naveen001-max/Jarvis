@@ -1,73 +1,42 @@
 import os
+import onnxruntime as ort
+import numpy as np
 import sounddevice as sd
-from piper import PiperVoice
-from pathlib import Path
+import json
 
+VOICE_DIR = "voices"
+VOICE_MODEL = os.path.join(VOICE_DIR, "hi_IN-pratham-medium.onnx")
+VOICE_CONFIG = os.path.join(VOICE_DIR, "hi_IN-pratham-medium.onnx.json")
 
-# ─────────────────────────────
-# 📢 Voice model paths
-# ─────────────────────────────
-# Hindi Piper model (already downloaded)
-HINDI_VOICE_PATH = Path("C:\Users\ns448\coding\jarvis/voices/hi_IN-pratham-medium.onnx")
+class JarvisTTS:
+    def __init__(self):
+        try:
+            self.sess = ort.InferenceSession(VOICE_MODEL)
+            with open(VOICE_CONFIG, "r", encoding="utf-8") as f:
+                self.cfg = json.load(f)
+            self.ok = True
+            print("[TTS] Hindi voice loaded (offline ONNX)")
+        except Exception as e:
+            print("[TTS] ❌ Failed to load:", e)
+            self.ok = False
 
-# English Piper model — download link given below
-ENGLISH_VOICE_PATH = Path("jarvis")/ "voices" / "en_US-amy-low.onnx"
+    def speak(self, text):
+        if not self.ok:
+            print("[TTS] ❌ Offline TTS not loaded.")
+            return
 
-from pathlib import Path
+        # Convert text → phonemes
+        # Using naive char embedding (model-specific)
+        tokens = np.array([[ord(c) for c in text]], dtype=np.int64)
 
-print(Path("C:\Users\ns448\coding\jarvis/voices/hi_IN-pratham-medium.onnx").exists())
-print(Path("C:\Users\ns448\coding\jarvis/voices/hi_IN-pratham-medium.onnx.json").exists())
-# ─────────────────────────────
-# 🧠 Load voice models at startup
-# ─────────────────────────────
-hindi_voice = None
-english_voice = None
+        # Run ONNX inference
+        audio = self.sess.run(None, {"input_text": tokens})[0].flatten()
 
-try:
-    hindi_voice = PiperVoice.load(HINDI_VOICE_PATH)
-    print(f"[TTS] ✅ Hindi voice loaded: {HINDI_VOICE_PATH}")
-except Exception as e:
-    print(f"[TTS] ❌ Failed to load Hindi voice: {e}")
+        # Normalize audio
+        audio = audio / np.max(np.abs(audio))
 
-if os.path.exists(ENGLISH_VOICE_PATH):
-    try:
-        english_voice = PiperVoice.load(ENGLISH_VOICE_PATH)
-        print(f"[TTS] ✅ English voice loaded: {ENGLISH_VOICE_PATH}")
-    except Exception as e:
-        print(f"[TTS] ⚠️ Failed to load English voice: {e}")
-else:
-    print("[TTS] ⚠️ English voice model not found. Hindi will be used for all languages.")
-
-# ─────────────────────────────
-# 🗣️ Main Speak Function
-# ─────────────────────────────
-def speak(text: str, lang_hint: str = "en"):
-    """
-    Speak the given text using Piper TTS.
-    - If lang_hint == 'hi' → Hindi voice.
-    - If lang_hint == 'en' → English voice (if available).
-    - Fallback to Hindi if English voice not loaded.
-    """
-    if not text or text.strip() == "":
-        return
-
-    voice = None
-    if lang_hint.lower().startswith("hi") and hindi_voice:
-        voice = hindi_voice
-    elif lang_hint.lower().startswith("en") and english_voice:
-        voice = english_voice
-    elif hindi_voice:
-        voice = hindi_voice
-    elif english_voice:
-        voice = english_voice
-
-    if not voice:
-        print("[TTS] ❌ No TTS voice model loaded.")
-        return
-
-    try:
-        audio = voice.speak_text(text)
-        sd.play(audio, samplerate=voice.config.sample_rate)
+        # Play
+        sd.play(audio, 22050)
         sd.wait()
-    except Exception as e:
-        print(f"[TTS] ❌ Error speaking: {e}")
+
+tts = JarvisTTS()

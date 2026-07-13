@@ -22,3 +22,4 @@ def handle_system_command(command: str) -> str:
         return "Opening browser"
 
     return None  # not handled here
+

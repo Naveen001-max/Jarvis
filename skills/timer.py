@@ -18,3 +18,4 @@ def handle_timer_command(text: str):
                 return f"Timer set for {seconds} seconds"
         return "Please specify how many seconds."
     return None
+

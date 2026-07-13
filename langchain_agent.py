@@ -1,62 +1,199 @@
+# langchain_agent.py — compatible with latest langchain_ollama
 import json
 import re
+import socket
 from langchain_ollama import OllamaLLM
+from langdetect import detect
 
-# primary model = llama3.2
-def load_model():
+# simple conversation memory
+history_messages = []
+
+def detect_lang_simple(text: str) -> str:
     try:
-        print("[LLM] Using Ollama: llama3.2")
-        return OllamaLLM(model="llama3.2", options={"num_ctx": 2048, "num_predict": 300})
+        return detect(text)
     except:
-        print("[LLM] llama3.2 failed. Switching to mistral")
-        return OllamaLLM(model="mistral", options={"num_ctx": 2048, "num_predict": 300})
+        return "en"
 
-llm = load_model()
+# -------------------------
+# LOAD MODELS (NO OPTIONS)
+# -------------------------
+def load_llm(model_name="llama3.2"):
+    try:
+        print("[LLM] Loading model:", model_name)
+        return OllamaLLM(model=model_name)   # ← NO OPTIONS ALLOWED
+    except Exception as e:
+        print("[LLM] Failed:", e)
+        return None
 
-# extract JSON
-def extract_json(text):
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group())
-        except:
-            return None
+reason_model = load_llm("mistral")
+chat_model   = load_llm("llama3.2")      # backup chat brain
+
+# -------------------------
+# JSON extraction
+# -------------------------
+def extract_first_json(text: str):
+    if not text:
+        return None
+    start = text.find("{")
+    if start == -1:
+        return None
+
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i+1]
     return None
 
+def clean_text_answer(text: str):
+    t = re.sub(r'^\s*Answer:\s*', '', text, flags=re.IGNORECASE)
+    t = re.sub(r'\{.*\}$', '', t, flags=re.DOTALL).strip()
+    return t
+
+SEARCH_WORDS = [
+        "search",
+        "google",
+        "look up",
+        "find on internet",
+        "search online",
+        "open website",
+        "खोजो",
+        "गूगल",
+        "इंटरनेट पर",
+        "वेब पर"
+]    
+def has_internet():
+    try:
+        socket.create_connection(("8.8.8.8", 53), timeout=2)
+        return True
+    except:
+        return False
+# -------------------------
+# MAIN AGENT
+# -------------------------
 def run_agent(user_text: str, active_app: str = "", lang_hint: str = ""):
-    prompt = f"""
-You are an offline JARVIS running locally.
-User language: {lang_hint}
-Active app: {active_app}
+    global history_messages
+    
+    
+    if not lang_hint:
+        lang_hint = detect_lang_simple(user_text)
+    
+    internet = has_internet()
+    text_lower = user_text.lower()
+    
+    if any(word in text_lower for word in SEARCH_WORDS):
 
-User request:
-{user_text}
+        if internet:
+            return "", {
+                "action": "search_web",
+                "query": user_text
+            }
 
-You MUST respond in this format:
+        else:
+            return (
+                "",
+                {
+                    "action": "answer",
+                    "text": "I don't have an internet connection right now."
+                }
+            )
+    
+    # decision prompt
+    reason_prompt = """
+    You are Jarvis, an offline AI assistant.
+    You must return ONLY valid JSON.
 
-Answer: <natural language reply>
-JSON: {{"action":"...", "text":"...", "target":"...", "query":"..."}}
+    Rules:
 
-Valid Actions:
-- open_app
-- type_text
-- search_text
-- search_web
-- answer
+    1. If the user asks for information, explanations, facts, definitions, coding help, general knowledge, mathematics, or conversation,
+    return:
 
-If you are unsure, use:
-{{"action":"answer","text":"I am not sure."}}
+    {
+    "action":"answer",
+    "text":"your answer"
+    }
+
+    2. You never use search_web.
+    Always answer the user unless asked to open an app.
+
+    3. Use open_app only if the user clearly wants to open an application.
+
+    Examples:
+
+    User: What is machine learning?
+    {
+    "action":"answer",
+    "text":"Machine learning is a branch of AI..."
+    }
+
+    User: Tell me about India.
+    {
+    "action":"answer",
+    "text":"India is a country in South Asia..."
+    }
+
+    User: Search machine learning on Google.
+    {
+    "action":"search_web",
+    "query":"machine learning"
+    }
+    
+    To open applications return:
+
+    {
+    "action":"open_app",
+    "target":"notepad"
+    }
+
+    Never use "app".
+    Always use "target".
+
+    User:
+    """ + user_text
+
+    try:
+        print("[DEBUG] Sending to Mistral...")
+        decision_raw = reason_model.invoke(reason_prompt)
+        print("[DEBUG] Mistral replied:")
+        print(decision_raw)
+    except Exception as e:
+        print("[Agent Decision Error]:", e)
+        decision_raw = ""
+
+    j = extract_first_json(decision_raw)
+
+    if j:
+        try:
+            action_data = json.loads(j)
+            reply_text = action_data.get("text", "")
+            return reply_text, action_data
+        except:
+            pass
+
+    # fallback → natural chat
+    chat_prompt = f"""
+You are Jarvis. Reply naturally in {lang_hint}.
+
+History:
+{history_messages}
+
+User: {user_text}
 """
 
     try:
-        response = llm.invoke(prompt)
-    except Exception as e:
-        print("[Jarvis LLM Error]", e)
-        return "LLM error", {"action": "answer", "text": "Error"}
+        print("[DEBUG] Sending to Llama...")
+        reply = chat_model.invoke(chat_prompt)
+        print("[DEBUG] Llama replied:")
+        print(reply)
+        reply = clean_text_answer(reply)
+    except:
+        reply = "Sorry, I had an error."
 
-    # extract JSON section
-    json_block = extract_json(response)
-    if json_block is None:
-        json_block = {"action": "answer", "text": response}
+    history_messages.append(f"User: {user_text}")
+    history_messages.append(f"Jarvis: {reply}")
+    history_messages = history_messages[-10:]
 
-    return response, json_block
+    return reply, { "action": "answer", "text": reply }
